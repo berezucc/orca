@@ -1,8 +1,11 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { expect, it } from 'vitest'
-import { agentModelCatalogInputStamp } from './agent-model-catalog-input-stamp'
+import {
+  agentExecutableStamp,
+  agentModelCatalogInputStamp
+} from './agent-model-catalog-input-stamp'
 
 it('invalidates the catalog stamp when the runnable CLI behind a same-named directory changes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'orca-catalog-path-'))
@@ -96,6 +99,41 @@ it('resolves relative configFiles and credentialFiles against input.cwd', async 
       credentialFiles: ['./creds/token.json']
     })
     expect(afterCredEdit).not.toBe(afterConfigEdit)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('follows npm .cmd shims and package.json on Windows upgrades and fails closed when unreadable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-catalog-cmd-shim-'))
+  try {
+    const pkgDir = join(root, 'node_modules', '@openai', 'codex')
+    const binDir = join(pkgDir, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const [pkgJson, cmdShim] = [join(pkgDir, 'package.json'), join(root, 'codex.cmd')]
+    await Promise.all([
+      writeFile(join(binDir, 'codex.js'), '#!/usr/bin/env node\n'),
+      writeFile(pkgJson, '{"name":"@openai/codex","version":"0.167.0"}\n'),
+      writeFile(
+        cmdShim,
+        `@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n)\r\n`
+      )
+    ])
+    const input = { command: cmdShim, cwd: root, env: {} }
+    const [execBefore, catalogBefore] = await Promise.all([
+      agentExecutableStamp(input),
+      agentModelCatalogInputStamp(input)
+    ])
+    expect(execBefore).not.toBeNull()
+
+    // Upgrade package.json while leaving codex.cmd and bin/codex.js untouched.
+    await writeFile(pkgJson, '{"name":"@openai/codex","version":"0.177.4","extra":true}\n')
+    expect(await agentExecutableStamp(input)).not.toBe(execBefore)
+    expect(await agentModelCatalogInputStamp(input)).not.toBe(catalogBefore)
+
+    // Unreadable binary fails closed (null) instead of causing restart loops.
+    await unlink(cmdShim)
+    expect(await agentExecutableStamp(input)).toBeNull()
   } finally {
     await rm(root, { recursive: true, force: true })
   }
